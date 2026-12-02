@@ -159,42 +159,40 @@ RESULT: on-call engineer served (p95 16.9 s, needs ≤ 20 s) · operations team 
  
 ![ui-runs](ui-runs.png)
  
-The list has four runs: the first two rows are my architecture B (ID `6e8a817e-...`), the last two are the example of step 1 (ID `0e69df78-...`). Each check shows two runs with the **same ID** and **different Run IDs**: the first run is `FAILED` (the simulated crash; the *Error* column shows the `SimulatedStop` exception raised in `crash_point`, after batch 65 had been written to Kafka), the second one continues and finishes (`FINISHED`, latest batch 192). The two checks have different IDs because `check_all` deletes the checkpoint before it starts (`reset()`), so the next check begins as a new query.
+The first two rows are my architecture B (ID `6e8a817e-...`), the last two are the example of step 1 (ID `0e69df78-...`). Each check has two runs with the **same ID** and different Run IDs: the first is `FAILED` (the simulated crash in `crash_point`, after batch 65 was written to Kafka), the second continues and finishes. The two checks have different IDs because `check_all` deletes the checkpoint first (`reset()`).
  
 **What did the restart reuse from the checkpoint?**
-- the **query ID** (it is stored in the checkpoint): the restarted query is the same query, only a new run;
-- the **offsets**: it continued where the first run stopped instead of starting at `latest` (the `startingOffsets` option is ignored when a checkpoint exists), and the batch numbering went on (first run ended at batch 65, second run at batch 192);
-- the **state and the watermark**: the counts of the intervals that were open at the crash. This is why the report is 100 % correct after the restart: without the state, the intervals open at the crash would have counted only the crashes after the restart.
-What the checkpoint could *not* prevent: the micro-batch that was written to Kafka but not yet noted in the checkpoint was processed again, which produced the 2 repeats of my check (and the 76 repeats of the example).
+- the **query ID**, so it is the same query, only a new run;
+- the **offsets**: it continued where the first run stopped instead of at `latest` (batch numbering went on: 65 → 192);
+- the **state and the watermark**: the counts of the intervals open at the crash. This is why the report is 100 % correct after the restart.
+Not prevented: the micro-batch that was written to Kafka but not yet noted in the checkpoint was processed again (2 repeats here, 76 in the example).
  
-**Which architecture of Exercise 7 does the checkpoint behave like?** Like the one with the **separate state file**: the data is written first and the position is saved afterwards. If the job stops in between, the same data is written again: *at-least-once*, duplicates are possible. It is not like the lake with the atomic `publish` (all or nothing, no duplicates), because the write to Kafka and the checkpoint are not one atomic step.
-
+**Which architecture of Exercise 7 does this resemble?** The one with the **separate state file**: data is written first, the position saved afterwards. A stop in between writes the same data again: *at-least-once*. It is not like the lake with the atomic `publish`, because the Kafka write and the checkpoint are not one atomic step.
 #### 5.2 Batch duration and watermark gap (`ui-delay.png`)
  
 ![ui-delay](ui-delay.png)
  
-A micro-batch takes about **0.4-0.75 s** (mostly 0.7 s), and the Global Watermark Gap is constant at about **30.5 s**: the watermark is always 30 s plus a little behind the newest event time, as configured.
+A micro-batch takes about **0.4-0.75 s**; the Global Watermark Gap is constant at about **30.5 s**, as configured.
  
-**How does that explain the alert delay?** In `update` mode the alert does *not* wait for the watermark: the 30 s gap does not appear in the delay at all (p50 -1.0 s, p95 16.9 s). In the example (`append`) the gap was the delay: 5 s watermark + the micro-batch gave 6.5 s. In B the alert is written in the micro-batch that sees the crash that completes the problem, so the delay is *arrival of that crash* + under 1 s. Because a micro-batch needs under 1 s, a page that comes 16.9 s after the interval ended can only have one cause: the crash that completed the problem was itself a **late record** (it arrived at least 16 s after its event time). So p95 is decided by the late records (5 % of all records, up to 30 s), not by Spark. This also means that the 20 s requirement is met with a margin of only 3 s, and it depends on the lateness of the data, not on the architecture alone.
+**What does that say about the alert delay?** In `update` mode the alert does not wait for the watermark, so the 30 s gap is not part of the delay (p50 -1.0 s, p95 16.9 s). In the example (`append`) the gap *was* the delay (5 s + batch = 6.5 s). In B the alert is written in the micro-batch that sees the crash that completes the problem. A page 16.9 s after the interval end is only possible if that crash was itself a **late record**, since a batch takes under 1 s. So p95 is set by the late records (5 %, up to 30 s), not by Spark, and the 20 s limit is met with only about 3 s of margin.
  
 #### 5.3 State and late rows (`ui-state.png`)
  
 ![ui-state](ui-state.png)
  
-**What does the query keep?** The state has a sawtooth shape between about **2,000 and 2,600 rows** (about 0.5-0.7 MB). Every 10 s about **630 rows are removed**: the (interval, user) pairs of one interval, which the watermark has now passed (about 630 of the 1,000 users have at least one severe crash per interval). Between the removals, the state holds the interval that is currently filling plus the ones that wait for late records (30 s watermark + 10 s interval = about 4 intervals × 630 rows). The state is therefore **bounded** and does not grow over time. Note that it holds all pairs with at least 1 crash, not only the ~80 alerts per interval: the filter `crash_count > 2` is applied after the aggregation, so the pairs with 1 or 2 crashes must be kept to be able to reach 3 later.
+**What does the query keep?** A sawtooth of **2,000-2,600 state rows** (0.5-0.7 MB). Every 10 s about **630 rows are removed**: the (interval, user) pairs of one interval that the watermark has passed. The state holds about 4 intervals (30 s watermark + 10 s interval), so it is bounded. It contains all pairs with at least 1 crash, not only the ~80 alerts per interval, because the filter `crash_count > 2` comes after the aggregation.
  
-**What does it lose?** **Late Rows Dropped By Watermark is 0** for the whole run: with a 30 s watermark no record was too late (the generator delays records by at most 30 s). That is why the report is 100 % correct. In the example (5 s watermark) 26 + 57 problems were wrong for exactly this reason. The price of the safety is the larger state (4 instead of about 2 intervals).
+**What does it lose?** **Late Rows Dropped By Watermark is 0**: no record was later than 30 s, which is why the report is 100 % correct. With the 5 s watermark of the example, 26 + 57 problems were wrong for this reason. The price is the larger state.
 
 ### The pager
  
 > The pager: what did it ignore in your run, and why does your architecture produce those messages? What would the on-call engineer get without its `if`?
 
-The pager is given in the notebook (section 4), nothing has to be implemented: it keeps the **first** message per key (`if key not in paged`) and ignores all later ones.
+The pager is given in the notebook; it keeps the **first** message per key and ignores later ones.
  
-**What did it ignore in my run?** Of the 821 messages in `crash_alerts` it turned 647 into pages and ignored 174:
-- **172 updates**: a later message for an already paged problem with a *new count*;
-- **2 repeats**: the same message with the *same count* again.
-**Why does architecture B produce them?**
-- *Updates:* in `update` mode an alert is written as soon as a user has 3 severe crashes and **again every time the count changes**. That happens whenever another crash of the same user and interval is counted, either because it comes in time after the 3rd one or because a late record arrives (the watermark keeps the state open for 30 s precisely so that late records can still change the count). I assume most of the 172 are plain 4th or 5th crashes: with about 1 severe crash per user and interval, roughly a quarter of the problems get one (the check does not separate the two causes).
-- *Repeats:* the restart. The simulated crash happens after a micro-batch was written to Kafka but before the checkpoint noted it as done, so the restarted query processes this micro-batch again and writes the same rows with the same counts a second time (at-least-once, see 5.1). There are only 2 of them because in `update` mode a micro-batch of 0.7 s contains only a few alerts. In the example (`append`) one micro-batch releases a whole interval, hence 76 repeats and 0 updates.
-**What would the on-call engineer get without the `if`?** One page per *message*: **821 pages for 647 problems**, i.e. 174 additional pages (27 % more): 172 times the same problem again with a higher count, and 2 exact duplicates. At night, one problem could page the engineer several times within seconds. (In the test bench the returned dictionary would also hold the *latest* count per problem, and the delay would be measured to the last version of an alert instead of the first one, so it would also look worse.) The `if` is exactly the work that architecture B moves from the stream to the reader: *the stream may send an alert several times, the reader decides what is new*. For the operations team the opposite rule applies: `ops_view` keeps the latest message per key, so repeats and updates are harmless.
+**What did it ignore?** Of 821 messages it made 647 pages and ignored 174: **172 updates** (same problem, new count) and **2 repeats** (same message again).
+ 
+**Why does B produce them?**
+- *Updates:* in `update` mode an alert is written at the 3rd crash and **again whenever the count changes**, either by another crash in time (a 4th or 5th) or by a late record. The check does not separate the two, but I assume most are 4th/5th crashes.
+- *Repeats:* the restart processes the last micro-batch again and writes the same rows a second time (at-least-once, see 5.1). There are only 2 because an `update` micro-batch holds few alerts; in the example (`append`) one micro-batch holds a whole interval, hence 76 repeats.
+**Without the `if`**, the engineer would get one page per message: **821 pages for 647 problems**, 174 more (27 %), i.e. the same problem again with a higher count. The `if` is the work B moves to the reader: the stream may send an alert several times, the reader decides what is new. `ops_view` needs no such rule, since it keeps the latest message per key.
