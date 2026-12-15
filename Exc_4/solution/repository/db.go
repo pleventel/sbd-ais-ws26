@@ -79,46 +79,25 @@ func prepopulate(dbConn *gorm.DB) error {
 		// don't prepopulate if has already run
 		return nil
 	}
-	
-	return dbConn.Transaction(func(tx *gorm.DB) error {
-		// create drink menu
-		// (the frontend has 8 bar colours, so we create at most 8 drinks)
-		drinks := []model.Drink{
-			{Name: "Espresso", Price: 2.50, Description: "Short, strong and black"},
-			{Name: "Cappuccino", Price: 3.20, Description: "Espresso with steamed milk foam"},
-			{Name: "Iced Tea", Price: 2.80, Description: "Peach flavoured, served cold"},
-			{Name: "Club Mate", Price: 3.00, Description: "The hacker's favourite"},
-			{Name: "Orange Juice", Price: 3.50, Description: "Freshly squeezed"},
-			{Name: "Beer", Price: 4.20, Description: "0.5l lager from the tap"},
-			{Name: "Aperol Spritz", Price: 6.50, Description: "Aperol, prosecco and soda"},
-			{Name: "Bloody Mary", Price: 7.00, Description: "The official Hungover Games survival kit"},
-		}
-		// After Create, GORM has written the generated primary keys back into
-		// the slice, so drinks[i].ID can be used as foreign key below.
-		if err := tx.Create(&drinks).Error; err != nil {
-			return err
-		}
 
-		// create orders
-		// Fixed seed -> the same "random" data on every fresh database
-		// (reproducible screenshots, reproducible bugs).
-		rng := rand.New(rand.NewPCG(42, 1024))
-		const orderCount = 40
-		now := time.Now()
-		orders := make([]model.Order, 0, orderCount)
-		for i := 0; i < orderCount; i++ {
-			// spread the orders over the last ~5 days (one every 3 hours), oldest first,
-			// so that the "Cumulative Orders Over Time" chart shows a real curve.
-			// CreatedAt is set explicitly; GORM only fills it automatically if it is zero.
-			ts := now.Add(-time.Duration(orderCount-i) * 3 * time.Hour)
-			orders = append(orders, model.Order{
-				Base:    model.Base{CreatedAt: ts, UpdatedAt: ts},
-				Amount:  uint64(rng.IntN(4) + 1), // 1..4 drinks per order
-				DrinkID: drinks[rng.IntN(len(drinks))].ID,
-			})
-		}
-		return tx.Create(&orders).Error
-	})
+
+	drinks := []model.Drink{
+		{Name: "Club Mate", Price: 3.50, Description: "Sparkling yerba mate"},
+		{Name: "Apfelschorle", Price: 3.20, Description: "Apple juice and sparkling water"},
+	}
+	if err := dbConn.Create(&drinks).Error; err != nil {
+		return err
+	}
+
+	orders := []model.Order{
+		{Amount: 2, DrinkID: drinks[0].ID},
+		{Amount: 1, DrinkID: drinks[1].ID},
+	}
+	if err := dbConn.Create(&orders).Error; err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (db *DatabaseHandler) GetDrinks() (drinks []model.Drink, err error) {

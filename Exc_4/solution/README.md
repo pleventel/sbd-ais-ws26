@@ -1,110 +1,17 @@
 # Exercise 4 &ndash; Solution
 
-## Phase 1 – Start PostgreSQL by hand
+## 1. Prepopulate database in code
 
-```bash
-cd Exc_4/solution
+> Prepopulate database in code.
 
-# Create the volume (explicit, so you can see it)
-docker volume create orderdb-data
+`NewDatabaseHandler()` already calls `dbConn.AutoMigrate(&model.Drink{}, &model.Order{})` and then `prepopulate(dbConn)`, which skips seeding if any `Drink` rows already exist.
 
-# Start the database
-docker run -d \
-  --name orderdb \
-  --network host \
-  --env-file debug.env \
-  -v orderdb-data:/var/lib/postgresql/18/docker \
-  postgres:18
-```
+**Algorithm:**
+1. Create sample `model.Drink` entries (`Name`, `Price`, `Description`). (Note that `Name` has a `unique, not null` constraint.)
+2. Insert the drinks with `dbConn.Create(&drinks)` so GORM populates their generated `ID`s.
+3. Create sample `model.Order` entries referencing those drink `ID`s via `DrinkID` (with `Amount` set) and insert them with `dbConn.Create(&orders)`.   
 
-### What is happening?
-
-docker first looks for `postgres:18` locally, but as it doesn't find it, it pulls it from docker hub (this only happens for the first time).
-Docker then creates an image at the data directory and injects the configs (variables) from `debug.env`.
-The entrypoint sees an empty directory, so `initdb` will start a temporary server, creates the database `order` and then stops the temp server. The final server is available now on the TCP port.
-The command `--network host` puts this port directly on the machine that it was run on.
-
-### Checks
-
-```bash
-docker ps                      # orderdb should be "Up"
-docker logs orderdb | tail -5  # expect: "database system is ready to accept connections"
-docker exec orderdb psql -U docker -d order -c '\conninfo'
-```
-
-Everything ran without issues.
-<details>
-
-<summary style="font-weight: bold">Outputs</summary>
-
-1. `docker ps` &mdash; the container showed up.
-2. `docker logs orderdb | tail -5`:
-    ```text
-    initdb: warning: enabling "trust" authentication for local connections
-    initdb: hint: You can change this by editing pg_hba.conf or using the option -A, or --auth-local and --auth-host, the next time you run initdb.
-    2026-12-12 11:01:52.173 UTC [1] LOG:  starting PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
-    2026-12-12 11:01:52.174 UTC [1] LOG:  listening on IPv4 address "0.0.0.0", port 5555
-    2026-12-12 11:01:52.174 UTC [1] LOG:  listening on IPv6 address "::", port 5555
-    2026-12-12 11:01:52.177 UTC [1] LOG:  listening on Unix socket "/var/run/postgresql/.s.PGSQL.5555"
-    2026-12-12 11:01:52.183 UTC [74] LOG:  database system was shut down at 2026-12-12 11:01:52 UTC
-    2026-12-12 11:01:52.188 UTC [1] LOG:  database system is ready to accept connections
-    done
-    server stopped
-
-    PostgreSQL init process complete; ready for start up.
-    ```
-
-3. `docker exec orderdb psql -U docker -d order -c '\conninfo'`:
-    ```text
-            Connection Information
-        Parameter       |        Value        
-    ----------------------+---------------------
-    Database             | order
-    Client User          | docker
-    Socket Directory     | /var/run/postgresql
-    Server Port          | 5555
-    Options              | 
-    Protocol Version     | 3.0
-    Password Used        | false
-    GSSAPI Authenticated | false
-    Backend PID          | 87
-    SSL Connection       | false
-    Superuser            | on
-    Hot Standby          | off
-    (12 rows)
-    ```
-
-</details>
-
-## Phase 2 – Connect a database viewer
-
-I used **VS Code Microsoft's PostgreSQL extention**.
-
-I used the following connection settings (as defined in `debug.env`):
-
-| Field | Value |
-| ----- | ----- |
-| Host/Server Name | `127.0.0.1` |
-| Port <sup>1, 2</sup>| `5555` |
-| Database | `order` |
-| User | `docker` |
-| Password | `docker` |
-| Connection Name <sup>3</sup> | `orderdb (local)` |
-
-Clicking on **Test Connection**, then **Save & Connect**. This ran without any issues, errors.
-
-**What to see now:** the database `order` exists but is **empty** (no tables!). The tables are created by the Go code (`AutoMigrate`) in the next phases. → That's expected, not an error.
-
----
-<sup>1</sup>: port `5432` could also be used also, but I rather used `PGPORT` from `debug.env`.
-
-<sup>2</sup>: is to be set in *Advanced* settings.
-
-<sup>3</sup>: this is optional.
-
-## Phase 3 – Prepopulate the database in code
-
-Updated `prepopulate` function the `Exc_4/solution/repository/db.go` file:
+In `repository/db.go`, the finalized function looks as follows:
 
 ```go
 func prepopulate(dbConn *gorm.DB) error {
@@ -122,44 +29,143 @@ func prepopulate(dbConn *gorm.DB) error {
 		return nil
 	}
 
-	return dbConn.Transaction(func(tx *gorm.DB) error {
-		// create drink menu
-		// (the frontend has 8 bar colours, so we create at most 8 drinks)
-		drinks := []model.Drink{
-			{Name: "Espresso", Price: 2.50, Description: "Short, strong and black"},
-			{Name: "Cappuccino", Price: 3.20, Description: "Espresso with steamed milk foam"},
-			{Name: "Iced Tea", Price: 2.80, Description: "Peach flavoured, served cold"},
-			{Name: "Club Mate", Price: 3.00, Description: "The hacker's favourite"},
-			{Name: "Orange Juice", Price: 3.50, Description: "Freshly squeezed"},
-			{Name: "Beer", Price: 4.20, Description: "0.5l lager from the tap"},
-			{Name: "Aperol Spritz", Price: 6.50, Description: "Aperol, prosecco and soda"},
-			{Name: "Bloody Mary", Price: 7.00, Description: "The official Hungover Games survival kit"},
-		}
-		// After Create, GORM has written the generated primary keys back into
-		// the slice, so drinks[i].ID can be used as foreign key below.
-		if err := tx.Create(&drinks).Error; err != nil {
-			return err
-		}
 
-		// create orders
-		// Fixed seed -> the same "random" data on every fresh database
-		// (reproducible screenshots, reproducible bugs).
-		rng := rand.New(rand.NewPCG(42, 1024))
-		const orderCount = 40
-		now := time.Now()
-		orders := make([]model.Order, 0, orderCount)
-		for i := 0; i < orderCount; i++ {
-			// spread the orders over the last ~5 days (one every 3 hours), oldest first,
-			// so that the "Cumulative Orders Over Time" chart shows a real curve.
-			// CreatedAt is set explicitly; GORM only fills it automatically if it is zero.
-			ts := now.Add(-time.Duration(orderCount-i) * 3 * time.Hour)
-			orders = append(orders, model.Order{
-				Base:    model.Base{CreatedAt: ts, UpdatedAt: ts},
-				Amount:  uint64(rng.IntN(4) + 1), // 1..4 drinks per order
-				DrinkID: drinks[rng.IntN(len(drinks))].ID,
-			})
-		}
-		return tx.Create(&orders).Error
-	})
+	drinks := []model.Drink{
+		{Name: "Club Mate", Price: 3.50, Description: "Sparkling yerba mate"},
+		{Name: "Apfelschorle", Price: 3.20, Description: "Apple juice and sparkling water"},
+	}
+	if err := dbConn.Create(&drinks).Error; err != nil {
+		return err
+	}
+
+	orders := []model.Order{
+		{Amount: 2, DrinkID: drinks[0].ID},
+		{Amount: 1, DrinkID: drinks[1].ID},
+	}
+	if err := dbConn.Create(&orders).Error; err != nil {
+		return err
+	}
+
+	return nil
 }
 ```
+
+
+## 2. Create multi-stage Dockerfile
+
+> Create multi-stage Dockerfile
+> - First stage (`builder`) should compile the application
+>   - Use `golang:1.27` as base image for the `builder` stage
+>   - During the first stage copy all contents to `/app` directory and execute the `scripts/build-application.sh` script
+>   - The `script/build-application.sh` creates a binary located at `/app/ordersystem`
+> - Second stage should copy the compiled binary from `builder` and start the application on container run
+>   - Use `alpine` as base image for the `run` stage
+
+**Stage 1 (`builder`):**
+```dockerfile
+FROM golang:1.27 AS builder
+
+WORKDIR /app
+COPY . .
+RUN chmod +x ./scripts/build-application.sh && ./scripts/build-application.sh
+```
+
+**Stage 2 (`run`):**
+```dockerfile
+FROM alpine:latest AS run
+
+WORKDIR /app
+COPY --from=builder /app/ordersystem /app/ordersystem
+
+EXPOSE 3000
+CMD ["/app/ordersystem"]
+```
+
+
+## 3. Start a PostgreSQL docker container
+> Start a PostgreSQL docker container (`postgres:18`) using plain docker commands
+> - Use environment variables in db
+> - Map the PostgreSQL storage (`/var/lib/postgresql/18/docker`) to a Docker volume to make it persistent
+> - Connect a database viewer to the db ([GoLand](https://www.jetbrains.com/help/go/quick-start-with-database-functionality.html), [VSCode](https://marketplace.visualstudio.com/items?itemName=ms-ossdata.vscode-pgsql), [DBeaver](https://dbeaver.io/))
+
+**Create the docker container:**
+```bash
+cd Exc_4/solution
+
+# Create the volume (explicit, so you can see it)
+docker volume create orderdb-data
+
+# Start the database
+docker run -d \
+  --name orderdb \
+  --network host \
+  --env-file debug.env \
+  -v orderdb-data:/var/lib/postgresql/18/docker \
+  postgres:18
+  -p 5555:5555
+```
+
+
+## 4. Build & run Orderservice
+
+> Build & run Orderservice container
+>   - Use environment variables in oderservice
+
+Run it with the following command:
+
+```bash
+docker build -t orderservice .
+```
+
+<details>
+<summary><b>Output</b> of <code>docker build -t orderservice .</code></summary>
+
+```text
+[+] Building 1081.4s (13/13) FINISHED                            docker:default
+ => [internal] load build definition from Dockerfile                       0.0s
+ => => transferring dockerfile: 300B                                       0.0s
+ => [internal] load metadata for docker.io/library/alpine:latest           2.4s
+ => [internal] load metadata for docker.io/library/golang:1.27             1.6s
+ => [internal] load .dockerignore                                          0.0s
+ => => transferring context: 2B                                            0.0s
+ => [builder 1/4] FROM docker.io/library/golang:1.27@sha256:69a6673773  1064.5s
+ => => resolve docker.io/library/golang:1.27@sha256:69a66737734b5ce5a8fd0  0.0s
+ => => sha256:52d38569f8eac605fc1a03ce3d4b697d345de82d1558528 126B / 126B  0.7s
+ => => sha256:690722e8f1df5048295007d73ea58a54f9aa14d3b 71.31MB / 71.31MB  9.4s
+ => => sha256:299a8534f335cda77fbe40ea636b09b9f35865 109.17MB / 109.17MB  11.5s
+ => => sha256:c2acb1a7e2440113768de2c5a81ca8c6c89281a43 67.82MB / 67.82MB  8.7s
+ => => sha256:f0be6780dc18eb58a60fabb4c8bedb0c3ea852f 25.65MB / 25.65MB  249.5s
+ => => sha256:133e21d3e00f3d2179ee10bc16a86f143abd8d09d 49.41MB / 49.41MB  8.3s
+ => => extracting sha256:133e21d3e00f3d2179ee10bc16a86f143abd8d09d42089b8  0.6s
+ => => extracting sha256:f0be6780dc18eb58a60fabb4c8bedb0c3ea852f4f3c7d199  0.3s
+ => => extracting sha256:c2acb1a7e2440113768de2c5a81ca8c6c89281a433d4e9f0  1.0s
+ => => extracting sha256:299a8534f335cda77fbe40ea636b09b9f35865c8c17f08ad  1.2s
+ => => extracting sha256:690722e8f1df5048295007d73ea58a54f9aa14d3b57620d0  1.9s
+ => => extracting sha256:52d38569f8eac605fc1a03ce3d4b697d345de82d1558528a  0.0s
+ => => extracting sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6  0.1s
+ => [run 1/3] FROM docker.io/library/alpine:latest@sha256:69447917796609c  7.2s
+ => => resolve docker.io/library/alpine:latest@sha256:69447917796609cfd4b  0.0s
+ => => sha256:916b0eb93fdee80c2fba4dbe91e5d1bec47c7d8424a 3.87MB / 3.87MB  7.0s
+ => => extracting sha256:916b0eb93fdee80c2fba4dbe91e5d1bec47c7d8424a3a15a  0.1s
+ => [internal] load build context                                          0.1s
+ => => transferring context: 45.40kB                                       0.0s
+ => [run 2/3] WORKDIR /app                                                 0.0s
+ => [builder 2/4] WORKDIR /app                                             0.6s
+ => [builder 3/4] COPY . .                                                 0.1s
+ => [builder 4/4] RUN chmod +x ./scripts/build-application.sh && ./scrip  11.6s
+ => [run 3/3] COPY --from=builder /app/ordersystem /app/ordersystem        0.1s
+ => exporting to image                                                     1.7s
+ => => exporting layers                                                    1.3s
+ => => exporting manifest sha256:30f35230c91139b1d7c60fa942e974feacbffa2f  0.0s
+ => => exporting config sha256:1d5e043f4e77df2f06dd5bda8cdce71d68b7e4c960  0.0s
+ => => exporting attestation manifest sha256:2d889c1c4f789a830ceac1f11c91  0.0s
+ => => exporting manifest list sha256:44823483b4848d331addaa00b7df982f50e  0.0s
+ => => naming to docker.io/library/orderservice:latest                     0.0s
+ => => unpacking to docker.io/library/orderservice:latest                  0.2s
+```
+</details>
+
+
+## Modified files
+
+`repotsitory/db.go`, `Dockerfile`, `run.sh`, `README.md`.
