@@ -213,10 +213,21 @@ Not met: **Fast** (both panels hit the 5 s limit once the 50 screens refresh, th
 >    The lecture slides "Where does the work happen?" and "Precomputing pays when many rows become few" help.
 >    One design for both panels or one per panel: your call. Stuck? Section 5 has hints.
 
-**Crash report:** mostly a *finding* problem (about 0.3 % of the records are severe crashes) with almost no reduction to gain from counting in advance, so it stays at **query time** in `logs`: a text index on `content` finds the word `crash`, an inverted index on `severity` finds High/Critical, and only the matching rows are read. <br>
+**Crash report:** mostly a *finding* problem (severe crashes are about 0.3 % of the loaded records and about 3 % of the live ones) with almost no reduction to gain from counting in advance, so it stays at **query time** in `logs`: a text index on `content` finds the word `crash`, an inverted index on `severity` finds High/Critical, and only the matching rows are read. <br>
 **Error rate:** a *counting* problem (every record, 3 statuses per interval); an index cannot count, so the work moves to **write time**: a second table `logs_errors` on the same topic (ingestion transform `interval_start` + `COUNT(*)` rollup), and the query only sums a few pre-counted rows.
 
 **Rejected:** a rollup or star-tree for the crash report as well. Precomputing only pays when many records fall into few groups; the severe crashes are spread over 1,000 users, so a group holds about one or two records and a rollup would store about as many rows as it replaces, and it would hard-code "severe" into the table.
+
+- **What the tables store:** `logs` keeps all the raw records (240,000 rows, 22 MB sealed in the last check) plus a
+  text index and two inverted indexes (`severity`, `user_id`): more disk and more work for every record that arrives.
+  `logs_errors` stores one row per interval and status (42 rows, nothing sealed yet), so its size does not depend on
+  how many records the log has. Pinot reads the topic twice, once per table.
+- **A new panel next month, crashes of *any* severity:** the crash report only drops `AND severity IN (...)`; nothing
+  changes in Pinot, and the text index already covers all the past records. A new panel on the rollup side (a different
+  grouping, e.g. by severity) is different: `logs_errors` has no such column, and a new transform only applies to
+  records read after it. It needs a new rollup table that reads the topic again from the first record (as long as
+  Kafka still holds them), or a slow query on `logs`. That is the price of doing the work at write time: the question
+  is fixed in advance.
 
 > 3. **Implement** it (section 5): your tables and the two queries.
 ```python
@@ -378,13 +389,15 @@ logs__0__2__20261215T1541Z                       40000   0: 200000 - ...        
 
 ### Inside Pinot
 
-- **How much less work:** the error rate gained most. The example reads `4,240,000` records (`numDocsScanned`,
-  8,480,000 values to aggregate); mine reads `<<N>>` rows, `<<factor>>` times less (`ui-stats.png`).
-- **Which operator:** read from the bottom up, the plan of my query (`ui-plan.png`) shows `<<operator>>` on
-  **`logs_errors`**: there is no filter to run and no 4 M records to count, the counting was already done at write
-  time in the other table.
+- **How much less work:** the error rate gained most. On the same log (240,000 rows) the example query reads
+  `240,000` records (`numDocsScanned`, 480,000 values to aggregate, 18 ms), mine reads `42` rows (126 values, 4 ms,
+  `ui-stats.png`): about `5,700` times less.
+- **Which operator:** read from the bottom up, the plan (`ui-plan.png`) starts with
+  `FILTER_MATCH_ENTIRE_SEGMENT(docs:42)` on **`logs_errors`**: no filter has to run, it just takes the 42 rows, and
+  `GROUP_BY(... sum(records))` adds them up. The counting of the 240,000 records was already done at write time, in
+  the other table.
 - **Where Pinot remembers where it stopped:** in the segments. Each sealed segment stores the Kafka offsets it holds
-  (`segment.realtime.startOffset` / `endOffset`, `ui-segment.png`), there is no consumer group; after a restart Pinot
+  (`segment.realtime.startOffset` / `endOffset`; `ui-segment.png`: `logs__0__0__20261215T1540Z`, 0 to 100000), there is no consumer group; after a restart Pinot
   continues after the last sealed segment and re-reads the consuming part. That is **architecture B of Exercise 7
   ("the lake is the truth")**: the position is found in the stored data itself, not in a separate state file (A),
   and nothing is deduplicated afterwards (C). A segment is built first and only then registered with its offsets,
@@ -394,4 +407,3 @@ logs__0__2__20261215T1541Z                       40000   0: 200000 - ...        
   Compared with Exercise 8 this behaves like architecture B (alert early, correct later) but without any state or
   watermark in a query: the cost is that an interval is **never final** (a number on the screen can still grow),
   that the work is repeated at every refresh, and that nothing is ever dropped, so the records must be kept.
-
